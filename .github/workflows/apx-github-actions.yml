@@ -1,0 +1,7 @@
+name: apx-github-actions
+on: [push, pull_request]
+jobs:
+  apx-github-actions:
+    uses: apx-dist/github-actions/.github/workflows/scan.yml@c2eb42661be0237d0b3275e2c079704eaa68b3d1 # v0.29.4
+    with: { org: apx-stage, zone: apx-stage.uk }
+    permissions: { contents: read, id-token: write }

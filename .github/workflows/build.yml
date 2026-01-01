@@ -1,0 +1,143 @@
+# Every push: both images are built, pushed to the public registry and attested. A commit on main is offered to the
+# deploy workflow; a commit on any other branch becomes the server's preview (saas-preview.<sites zone>).
+# Repository variables (not secrets): APX_ZONE, AWS_REGION (the registry's, us-east-1), SAAS_REGISTRY, AWS_PUBLISH_ROLE.
+name: Build
+on:
+  push:
+    branches: ['**']
+permissions: {}
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write # the registry's role, and the attestations' signatures, GitHub's and apx's
+      attestations: write
+    outputs:
+      app: ${{ steps.names.outputs.app }}@${{ steps.app.outputs.digest }}
+      db: ${{ steps.names.outputs.db }}@${{ steps.db.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Image names
+        id: names
+        env:
+          REGISTRY: ${{ vars.SAAS_REGISTRY }}
+        run: |
+          echo "app=$REGISTRY/playground-saas" >> "$GITHUB_OUTPUT"
+          echo "db=$REGISTRY/playground-saas-db" >> "$GITHUB_OUTPUT"
+      - name: Fetch apx-launch
+        run: ./stage.sh
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ vars.AWS_PUBLISH_ROLE }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: public.ecr.aws
+      - id: app
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          build-args: PLAYGROUND=1
+          push: true
+          tags: ${{ steps.names.outputs.app }}:sha-${{ github.sha }}
+      - id: db
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: db/Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.names.outputs.db }}:sha-${{ github.sha }}
+      # GitHub keeps the attestations; deploy.yml verifies them by digest through GitHub's API.
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ steps.names.outputs.app }}
+          subject-digest: ${{ steps.app.outputs.digest }}
+          create-storage-record: false
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ steps.names.outputs.db }}
+          subject-digest: ${{ steps.db.outputs.digest }}
+          create-storage-record: false
+      - uses: apx-dist/github-actions/attest@c2eb42661be0237d0b3275e2c079704eaa68b3d1 # v0.29.4
+        with:
+          org: apx-stage
+          zone: ${{ vars.APX_ZONE }}
+          subjects: >-
+            ${{ steps.names.outputs.app }}@${{ steps.app.outputs.digest }}
+            ${{ steps.names.outputs.db }}@${{ steps.db.outputs.digest }}
+
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    needs: build
+    uses: ./.github/workflows/deploy.yml
+    permissions:
+      contents: read
+      attestations: read
+      id-token: write
+    with:
+      app: ${{ needs.build.outputs.app }}
+      db: ${{ needs.build.outputs.db }}
+
+  # The branch's preview: a release like production's, of the preview Compose project, tag `preview`, signed as this
+  # workflow on this branch. The server takes the newest one (pull.sh preview); main's production is untouched.
+  preview:
+    if: github.ref != 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    concurrency:
+      group: preview
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write # the registry's role and the release's signature
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ vars.AWS_PUBLISH_ROLE }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: public.ecr.aws
+      - name: Write the release
+        env:
+          SAAS_IMAGE: ${{ needs.build.outputs.app }}
+        run: |
+          mkdir release
+          cp deploy/compose-preview.yaml release/compose.yaml
+          printf 'SAAS_IMAGE=%s\n' "$SAAS_IMAGE" > release/images.env
+          printf 'FROM scratch\nCOPY compose.yaml images.env /\n' > release/Dockerfile
+      - id: release
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: release
+          platforms: linux/amd64
+          push: true
+          tags: ${{ vars.SAAS_REGISTRY }}/playground-saas:preview
+      - name: Sign the release
+        env:
+          RELEASE: ${{ vars.SAAS_REGISTRY }}/playground-saas@${{ steps.release.outputs.digest }}
+          COSIGN: ghcr.io/sigstore/cosign/cosign:v3.1.7@sha256:14c59b6bf8c81a92558aef3628978860e0ca4997797cff8d1bb363d61266134d
+        run: |
+          docker run --rm --user "$(id -u)" --env HOME=/tmp --env DOCKER_CONFIG=/docker --volume "$HOME/.docker:/docker:ro" \
+            --env ACTIONS_ID_TOKEN_REQUEST_URL --env ACTIONS_ID_TOKEN_REQUEST_TOKEN \
+            "$COSIGN" sign --yes "$RELEASE"
+      - name: Say which branch the preview runs
+        env:
+          BRANCH: ${{ github.ref_name }}
+          RELEASE: ${{ steps.release.outputs.digest }}
+        run: echo "::notice::saas-preview takes $BRANCH ($RELEASE) within a minute or two"

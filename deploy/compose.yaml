@@ -1,0 +1,144 @@
+# The demo on its server: one image, four services, one per way in (a service in apx has one front), and Postgres.
+# The server runs it (pull.sh); by hand it needs SAAS_IMAGE, SAAS_DB_IMAGE, APX_ZONE and SITES_ZONE.
+#
+# Every container that needs a secret starts through apx-launch, which signs in as its own service with the server's host
+# token: /run/apx-identity is apx-hostd's, and /etc/apx/<service>.credential holds the line host:<organization>:<service>
+# (root-owned, mode 0400, not a secret). README.md lists what the server must have.
+name: saas
+
+x-app: &app
+  image: ${SAAS_IMAGE:?the site's image, by digest}
+  user: '0:0' # the launcher starts as root and runs the site as 1000:1000 (the image's entrypoint)
+  restart: unless-stopped
+  stop_grace_period: 35s
+  logging: &logging
+    driver: local
+    options: { max-size: 10m, max-file: '3' }
+
+x-identity: &identity # The directory, never the file: apx-hostd replaces the file every minute.
+  type: bind
+  source: /run/apx-identity
+  target: /run/apx-identity
+  read_only: true
+  bind: { create_host_path: false }
+
+x-health: &health
+  interval: 10s
+  timeout: 5s
+  retries: 6
+  start_period: 60s
+
+services:
+  # Cloudflare in front, over HTTP: the provider's firewall opens 8080 to Cloudflare's addresses only.
+  saas:
+    <<: *app
+    command: ['--ingress', '8000:8001', '--', 'sh', 'start-web.sh']
+    environment:
+      APX_ZONE: ${APX_ZONE:?the apx installation's domain}
+      PUBLIC_URL: https://saas.${SITES_ZONE:?the sites' domain}
+    # IPv4 only, here and below: Docker would hand an IPv6 visitor over from its own address.
+    ports: ['0.0.0.0:8080:8000']
+    volumes:
+      - *identity
+      - /etc/apx/pg.prod.saas.credential:/run/secrets/apx_credential:ro
+    depends_on:
+      db: { condition: service_healthy }
+    healthcheck:
+      <<: *health
+      test: ['CMD', 'python', '-c', "import urllib.request as r; r.urlopen('http://127.0.0.1:8000/pg/health', timeout=4)"]
+
+  # Behind the tunnel below; no port is published. The others wait for `saas`, which runs the migrations.
+  saas-tunnel:
+    <<: *app
+    command: ['--ingress', '8000:8001', '--ingress-staff', 'staff-saas-tunnel.${SITES_ZONE}', '--', 'sh', 'start-web.sh']
+    # The egress lock (features.egress-beacon): the launcher installs it inside the container and runs the site as
+    # 1000:1000, which cannot undo it.
+    cap_add: [NET_ADMIN]
+    environment:
+      APX_ZONE: ${APX_ZONE}
+      PUBLIC_URL: https://saas-tunnel.${SITES_ZONE}
+    volumes:
+      - *identity
+      - /etc/apx/pg.prod.saas-tunnel.credential:/run/secrets/apx_credential:ro
+    depends_on:
+      saas: { condition: service_healthy }
+    healthcheck:
+      <<: *health
+      test: ['CMD', 'python', '-c', "import urllib.request as r; r.urlopen('http://127.0.0.1:8000/pg/health', timeout=4)"]
+
+  # The tunnel's own settings, kept at Cloudflare, send both its hostnames to http://saas-tunnel:8000. Its token comes from
+  # apx as TUNNEL_TOKEN, which cloudflared reads. Cloudflare's image has no launcher, so it runs the server's.
+  cloudflared:
+    image: cloudflare/cloudflared:2026.12.2@sha256:1984c699f48667554b8249e4f4953bf3d217ec20a9f6974a3770fb79712087e4
+    user: '0:0' # the launcher starts as root and runs cloudflared as 65532, the image's own user
+    entrypoint: ['/usr/local/bin/apx-launch', '--user', '65532:65532', '--values', 'env', '--']
+    command: ['/usr/local/bin/cloudflared', 'tunnel', '--no-autoupdate', 'run']
+    restart: unless-stopped
+    environment:
+      APX_ZONE: ${APX_ZONE}
+    logging: *logging
+    volumes:
+      - *identity
+      - /etc/apx/pg.prod.saas-cloudflared.credential:/run/secrets/apx_credential:ro
+      - /usr/local/bin/apx-launch:/usr/local/bin/apx-launch:ro
+    depends_on:
+      saas-tunnel: { condition: service_healthy }
+
+  # Behind the server's nginx (nginx/saas-nginx.conf.template). It shares the server's network, so nginx reaches it from
+  # 127.0.0.1, the one address the service trusts as its proxy; the site itself listens on loopback only.
+  saas-nginx:
+    <<: *app
+    network_mode: host
+    extra_hosts: ['db:127.0.0.1']
+    command: ['--ingress', '8002:8003', '--ingress-staff', 'staff-saas-nginx.${SITES_ZONE}', '--', 'sh', 'start-web.sh']
+    environment:
+      APX_ZONE: ${APX_ZONE}
+      PUBLIC_URL: https://saas-nginx.${SITES_ZONE}
+      WEB_BIND: 127.0.0.1
+    volumes:
+      - *identity
+      - /etc/apx/pg.prod.saas-nginx.credential:/run/secrets/apx_credential:ro
+    depends_on:
+      saas: { condition: service_healthy }
+    healthcheck:
+      <<: *health
+      test: ['CMD', 'python', '-c', "import urllib.request as r; r.urlopen('http://127.0.0.1:8002/pg/health', timeout=4)"]
+
+  # Nothing in front: visitors connect to the launcher itself, over HTTP, on 8081. So it serves the
+  # health page and the visitor echo only.
+  saas-direct:
+    <<: *app
+    command: ['--ingress', '8000:8001', '--', 'sh', 'start-web.sh']
+    environment:
+      APX_ZONE: ${APX_ZONE}
+      PLAYGROUND_DIRECT: '1'
+    ports: ['0.0.0.0:8081:8000']
+    volumes:
+      - *identity
+      - /etc/apx/pg.prod.saas-direct.credential:/run/secrets/apx_credential:ro
+    depends_on:
+      saas: { condition: service_healthy }
+    healthcheck:
+      <<: *health
+      test: ['CMD', 'python', '-c', "import urllib.request as r; r.urlopen('http://127.0.0.1:8000/pg/health', timeout=4)"]
+
+  db:
+    image: ${SAAS_DB_IMAGE:?the database's image, by digest}
+    user: '0:0'
+    restart: unless-stopped
+    stop_grace_period: 35s
+    logging: *logging
+    environment:
+      APX_ZONE: ${APX_ZONE}
+    ports: ['127.0.0.1:5432:5432'] # for saas-nginx, on the server's network
+    volumes:
+      - *identity
+      - /etc/apx/pg.prod.saas-db.credential:/run/secrets/apx_credential:ro
+      - data:/var/lib/postgresql/data
+    healthcheck:
+      <<: *health
+      # Over TCP: while the first start makes the roles, Postgres answers on its socket only.
+      test: ['CMD', 'pg_isready', '-h', '127.0.0.1', '-U', 'app', '-d', 'app']
+
+volumes:
+  data:

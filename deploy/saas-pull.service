@@ -1,0 +1,12 @@
+[Unit]
+Description=Pull the saas site's release
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/saas/pull.conf
+# The server's own copy, installed once: a release never replaces the script that checks releases as root. The preview
+# first, and its failure ignored (`-`), so a broken branch build never holds production back.
+ExecStart=-/usr/local/sbin/saas-pull preview
+ExecStart=/usr/local/sbin/saas-pull production
