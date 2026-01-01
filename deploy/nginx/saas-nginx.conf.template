@@ -1,0 +1,38 @@
+# nginx on the server, in front of the service pg.prod.saas-nginx. ${SITES_ZONE} is the only placeholder (envsubst
+# '$SITES_ZONE', or Terraform's templatefile). The certificate, one for both names, comes from
+#   certbot certonly --webroot -w /var/www/certbot --cert-name saas-nginx -d <saas-nginx host> -d <staff host>
+# On a new server the second server block can load only once that certificate exists.
+server {
+  listen 80;
+  listen [::]:80;
+  server_name saas-nginx.${SITES_ZONE} staff-saas-nginx.${SITES_ZONE};
+
+  location /.well-known/acme-challenge/ {
+    root /var/www/certbot;
+  }
+  location / {
+    return 301 https://$host$request_uri;
+  }
+}
+
+server {
+  listen 443 ssl;
+  listen [::]:443 ssl;
+  server_name saas-nginx.${SITES_ZONE} staff-saas-nginx.${SITES_ZONE};
+
+  ssl_certificate /etc/letsencrypt/live/saas-nginx/fullchain.pem;
+  ssl_certificate_key /etc/letsencrypt/live/saas-nginx/privkey.pem;
+  ssl_protocols TLSv1.2 TLSv1.3;
+
+  location / {
+    # The launcher's port (deploy/compose.yaml). It takes the visitor from the last X-Forwarded-For address that is not
+    # its trusted proxy, 127.0.0.1.
+    proxy_pass http://127.0.0.1:8002;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    # A streamed summary reaches the visitor as it is written.
+    proxy_buffering off;
+  }
+}

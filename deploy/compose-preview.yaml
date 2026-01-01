@@ -1,0 +1,39 @@
+# A branch's preview on the same server (build.yml on any branch but main; pull.sh preview): one service of the site's
+# image, behind the server's Cloudflare Tunnel at saas-preview.<sites zone>. It joins the production project's network,
+# so cloudflared reaches it by name and it uses the production database: a branch that changes the schema changes it
+# for production too (the playground's data is disposable). It signs in as its own apx service, pg.prod.saas-preview.
+# The release carries this file as compose.yaml, with images.env naming SAAS_IMAGE.
+name: saas-preview
+
+services:
+  saas-preview:
+    image: ${SAAS_IMAGE:?the branch's image, by digest}
+    user: '0:0'
+    restart: unless-stopped
+    stop_grace_period: 35s
+    command: ['--ingress', '8000:8001', '--', 'sh', 'start-web.sh']
+    environment:
+      APX_ZONE: ${APX_ZONE:?the apx installation's domain}
+      PUBLIC_URL: https://saas-preview.${SITES_ZONE:?the sites' domain}
+    volumes:
+      # Its own service's directory, never the shared /run/apx-identity (it signs in as no service).
+      - type: bind
+        source: /run/apx-hostd-services/pg.prod.saas-preview
+        target: /run/apx-identity
+        read_only: true
+        bind: { create_host_path: false }
+      - /etc/apx/pg.prod.saas-preview.credential:/run/secrets/apx_credential:ro
+    logging:
+      driver: local
+      options: { max-size: 10m, max-file: '3' }
+    healthcheck:
+      test: ['CMD', 'python', '-c', "import urllib.request as r; r.urlopen('http://127.0.0.1:8000/pg/health', timeout=4)"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 60s
+
+networks:
+  default:
+    name: saas_default
+    external: true
